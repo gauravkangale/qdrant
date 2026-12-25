@@ -61,13 +61,11 @@ enum RetryAction {
     Fail(Status),
     RetryOnce(Status),
     RetryWithBackoff(Status),
-    RetryImmediately(Status),
 }
 
 #[derive(Debug)]
 enum HealthCheckError {
     NoChannel,
-    ConnectionError(TonicError),
     RequestError(Status),
 }
 
@@ -230,45 +228,36 @@ impl TransportChannelPool {
         }
     }
 
-    /// Checks if the channel is still alive.
+    /// Probe the connection carrying the request, not another item in the pool.
     ///
-    /// It uses duplicate "fast" channel, equivalent to the original, but with smaller timeout.
-    /// If it can't get healthcheck response in the timeout, it assumes the channel is dead.
-    /// And we need to drop the pool for the uri and try again.
-    /// For performance reasons, we start the check only after `SMART_CONNECT_TIMEOUT`.
-    async fn check_connectability(&self, uri: &Uri) -> HealthCheckError {
+    /// A healthy sibling connection must not hide a stalled one. Keep checking
+    /// that the peer is still present, so removing its pool cancels the watch.
+    async fn check_connectability(
+        &self,
+        uri: &Uri,
+        channel: &CountedItem<Channel>,
+    ) -> HealthCheckError {
+        let mut client = QdrantClient::new(channel.item().clone());
         loop {
             tokio::time::sleep(SMART_CONNECT_INTERVAL).await;
-            let channel = self.get_pooled_channel(uri).await;
-            match channel {
-                None => return HealthCheckError::NoChannel,
-                Some(Err(tonic_error)) => return HealthCheckError::ConnectionError(tonic_error),
-                Some(Ok(channel)) => {
-                    let mut client = QdrantClient::new(channel.item().clone());
+            if !self.uri_to_pool.read().await.contains_key(uri) {
+                return HealthCheckError::NoChannel;
+            }
 
-                    let resp: Result<_, Status> = select! {
-                        res = client.health_check(HealthCheckRequest {}) => {
-                            res
-                        }
-                        _ = tokio::time::sleep(HEALTH_CHECK_TIMEOUT) => {
-                            // Current healthcheck timed out, but maybe there were other requests
-                            // that succeeded in a given time window.
-                            // If so, we can continue watching.
-                            if channel.last_success_age() > HEALTH_CHECK_TIMEOUT {
-                                return HealthCheckError::RequestError(Status::deadline_exceeded(format!("Healthcheck timeout {}ms exceeded", HEALTH_CHECK_TIMEOUT.as_millis())))
-                            } else {
-                                continue;
-                            }
-                        }
-                    };
-                    match resp {
-                        Ok(_) => {
-                            channel.report_success();
-                            // continue watching
-                        }
-                        Err(status) => return HealthCheckError::RequestError(status),
+            let resp: Result<_, Status> = select! {
+                res = client.health_check(HealthCheckRequest {}) => res,
+                _ = tokio::time::sleep(HEALTH_CHECK_TIMEOUT) => {
+                    // Other successful requests on this connection are evidence
+                    // that it is still alive, even if this health check timed out.
+                    if channel.last_success_age() > HEALTH_CHECK_TIMEOUT {
+                        return HealthCheckError::RequestError(Status::deadline_exceeded(format!("Healthcheck timeout {}ms exceeded", HEALTH_CHECK_TIMEOUT.as_millis())));
                     }
+                    continue;
                 }
+            };
+            match resp {
+                Ok(_) => channel.report_success(),
+                Err(status) => return HealthCheckError::RequestError(status),
             }
         }
     }
@@ -301,7 +290,7 @@ impl TransportChannelPool {
                     Err(err) => RequestFailure::RequestError(classify_timeout(err))
                 }
             }
-            res = self.check_connectability(uri) => {
+            res = self.check_connectability(uri, &channel) => {
                RequestFailure::HealthCheck(res)
             }
         };
@@ -353,16 +342,6 @@ impl TransportChannelPool {
                             // So we can just fail the request.
                             RetryAction::Fail(Status::unavailable(format!(
                                 "Peer {uri} is not available"
-                            )))
-                        }
-                        HealthCheckError::ConnectionError(error) => {
-                            // Can't establish connection to the server during the healthcheck.
-                            // Possible situation:
-                            // - Server was killed during the request processing and request timed out.
-                            // Actions:
-                            // - retry no backoff
-                            RetryAction::RetryImmediately(Status::unavailable(format!(
-                                "Failed to connect to {uri}, error: {error}"
                             )))
                         }
                         HealthCheckError::RequestError(status) => {
@@ -418,7 +397,6 @@ impl TransportChannelPool {
 
             let (backoff_time, fallback_status) = match action {
                 RetryAction::Fail(err) => return Err(RequestError::FromClosure(err)),
-                RetryAction::RetryImmediately(fallback_status) => (Duration::ZERO, fallback_status),
                 RetryAction::RetryWithBackoff(fallback_status) => {
                     // Calculate backoff
                     let backoff = DEFAULT_BACKOFF * 2u32.pow(attempt as u32)
@@ -462,5 +440,96 @@ impl TransportChannelPool {
     /// Default time to wait for a request to complete.
     pub fn request_timeout(&self) -> Duration {
         self.grpc_timeout
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+    use std::net::SocketAddr;
+
+    use parking_lot::Mutex;
+    use tokio::net::TcpListener;
+    use tonic::transport::Server;
+    use tonic::transport::server::TcpIncoming;
+    use tonic::{Response, async_trait};
+
+    use super::*;
+    use crate::grpc::qdrant::HealthCheckReply;
+    use crate::grpc::qdrant::qdrant_server::{Qdrant, QdrantServer};
+
+    #[derive(Default)]
+    struct OneStalledConnection {
+        stalled_peer: Mutex<Option<SocketAddr>>,
+    }
+
+    #[async_trait]
+    impl Qdrant for OneStalledConnection {
+        async fn health_check(
+            &self,
+            request: Request<HealthCheckRequest>,
+        ) -> Result<Response<HealthCheckReply>, Status> {
+            let peer = request.remote_addr().expect("TCP peer address");
+            let stalls = {
+                let mut stalled_peer = self.stalled_peer.lock();
+                if request.metadata().contains_key("x-test-stall") {
+                    *stalled_peer = Some(peer);
+                }
+                *stalled_peer == Some(peer)
+            };
+            if stalls {
+                return pending().await;
+            }
+            Ok(Response::new(HealthCheckReply {
+                title: String::new(),
+                version: String::new(),
+                commit: None,
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn health_check_probes_the_connection_used_by_the_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri: Uri = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let server = tokio::spawn(
+            Server::builder()
+                .add_service(QdrantServer::new(OneStalledConnection::default()))
+                .serve_with_incoming(TcpIncoming::from(listener)),
+        );
+        let pool = TransportChannelPool::default();
+
+        // The tagged request stalls its TCP connection. The other pooled
+        // connection remains healthy, so probing that one masks the failure.
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.make_request(
+                &uri,
+                &|channel| async move {
+                    let mut request = Request::new(HealthCheckRequest {});
+                    request
+                        .metadata_mut()
+                        .insert("x-test-stall", "1".parse().unwrap());
+                    QdrantClient::new(channel).health_check(request).await
+                },
+                Duration::from_secs(30),
+            ),
+        )
+        .await;
+        server.abort();
+
+        let failure = result
+            .expect("health check must detect the stalled connection")
+            .expect_err("the stalled request should fail");
+        assert!(
+            matches!(
+                failure,
+                RequestFailure::HealthCheck(HealthCheckError::RequestError(ref status))
+                    if status.code() == Code::DeadlineExceeded
+            ),
+            "{failure:?}"
+        );
     }
 }
